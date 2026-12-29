@@ -160,6 +160,11 @@ type Bus interface {
   - Fixed `Recv` exceeding its timeout
   - Bus warnings reported together with a message or by the error counters are no reading errors, use `Status` to check for them
 
+- v1.2.3:
+  - Fixed message type of received messages: extended remote frames and echo frames were reported as standard data frames
+  - Added `Message.TimeStampMicros` as `Message.TimeStamp` only contains full seconds, and `Message.IsEcho`
+  - Fixed crash on received messages with a DLC above 8
+
 ## Known Issues
 
 This section lists all known-issues, missing features and open bugs.

@@ -33,12 +33,15 @@ const (
 type Message struct {
 	ID         MessageID
 	Data       []byte
-	TimeStamp  uint64      // only set when receiving message
+	TimeStamp  uint64      // only set when receiving message, in full seconds. Use TimeStampMicros for a higher resolution
 	Type       MessageType // only set when receiving message
 	DLC        uint8       // only set when receiving message
 	Channel    string      // only set when receiving message
 	IsExtended bool        // only set when receiving message
 	IsFD       bool        // only set when receiving message
+
+	TimeStampMicros uint64 // only set when receiving message, same time as TimeStamp in microseconds
+	IsEcho          bool   // only set when receiving message, message was sent by this channel (see Config.RecvEchoFrames)
 }
 
 // Interface for all main CANBus functionality. Lower device interfaces may support more functionality

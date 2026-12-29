@@ -109,3 +109,47 @@ func TestReadBuffer(t *testing.T) {
 		})
 	}
 }
+
+func TestConvertMessageType(t *testing.T) {
+	for _, tc := range []struct {
+		raw              TPCANMessageType
+		want             gocan.MessageType
+		isExtended, echo bool
+	}{
+		{PCAN_MESSAGE_STANDARD, gocan.DataFrame, false, false},
+		{PCAN_MESSAGE_EXTENDED, gocan.DataFrame, true, false},
+		{PCAN_MESSAGE_RTR, gocan.RemoteFrame, false, false},
+		{PCAN_MESSAGE_RTR | PCAN_MESSAGE_EXTENDED, gocan.RemoteFrame, true, false},
+		{PCAN_MESSAGE_ECHO, gocan.DataFrame, false, true},
+		{PCAN_MESSAGE_ECHO | PCAN_MESSAGE_EXTENDED, gocan.DataFrame, true, true},
+		{PCAN_MESSAGE_ECHO | PCAN_MESSAGE_RTR | PCAN_MESSAGE_EXTENDED, gocan.RemoteFrame, true, true},
+		{PCAN_MESSAGE_ERRFRAME, gocan.ErrorFrame, false, false},
+		{PCAN_MESSAGE_STATUS, gocan.ErrorFrame, false, false},
+	} {
+		msg := (&pcanBus{}).convertMessage(&TPCANMsg{MsgType: tc.raw}, &TPCANTimestamp{})
+		if msg.Type != tc.want || msg.IsExtended != tc.isExtended || msg.IsEcho != tc.echo || msg.IsFD {
+			t.Errorf("type 0x%X: got %+v", tc.raw, msg)
+		}
+	}
+}
+
+func TestConvertMessageContent(t *testing.T) {
+	bus := &pcanBus{Config: gocan.Config{Channel: "PCAN_USBBUS1"}}
+
+	msg := bus.convertMessage(&TPCANMsg{ID: 0x123, DLC: 2, Data: [8]byte{1, 2, 3}}, &TPCANTimestamp{Millis: 1500, Micros: 7})
+	if msg.ID != 0x123 || msg.DLC != 2 || string(msg.Data) != "\x01\x02" || msg.Channel != "PCAN_USBBUS1" {
+		t.Errorf("got %+v", msg)
+	}
+	if msg.TimeStamp != 1 || msg.TimeStampMicros != 1500007 {
+		t.Errorf("got timestamps %v s, %v µs", msg.TimeStamp, msg.TimeStampMicros)
+	}
+
+	// 2^32 ms and 1 ms
+	msg = bus.convertMessage(&TPCANMsg{DLC: 15}, &TPCANTimestamp{Millis: 1, MillisOverflow: 1})
+	if msg.TimeStampMicros != 4294967297000 {
+		t.Errorf("got timestamp %v µs", msg.TimeStampMicros)
+	}
+	if len(msg.Data) != 8 || msg.DLC != 15 {
+		t.Errorf("got %d bytes, DLC %d", len(msg.Data), msg.DLC)
+	}
+}

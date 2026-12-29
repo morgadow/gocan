@@ -335,28 +335,29 @@ func (p *pcanBus) read(timeout int) (msg *gocan.Message, empty bool, err error) 
 
 // Converts a message of the driver
 func (p *pcanBus) convertMessage(msg *TPCANMsg, timestamp *TPCANTimestamp) *gocan.Message {
-	var msgType gocan.MessageType
+	// the message type is a bit field, eg. an echo of an extended remote frame sets three bits
+	is := func(flag TPCANMessageType) bool { return msg.MsgType&flag != 0 }
 
-	// determine message frame type
-	switch msg.MsgType {
-	case PCAN_MESSAGE_STANDARD, PCAN_MESSAGE_EXTENDED:
-		msgType = gocan.DataFrame
-	case PCAN_MESSAGE_RTR:
-		msgType = gocan.RemoteFrame
-	case PCAN_MESSAGE_ERRFRAME, PCAN_MESSAGE_STATUS:
+	msgType := gocan.DataFrame
+	switch {
+	case is(PCAN_MESSAGE_ERRFRAME | PCAN_MESSAGE_STATUS):
 		msgType = gocan.ErrorFrame
+	case is(PCAN_MESSAGE_RTR):
+		msgType = gocan.RemoteFrame
 	}
 
 	micros := uint64(timestamp.Micros) + 1000*uint64(timestamp.Millis) + 0x100000000*1000*uint64(timestamp.MillisOverflow)
 
 	return &gocan.Message{
-		ID:         gocan.MessageID(msg.ID),
-		TimeStamp:  bootTimeEpoch + micros/(1000*1000),
-		Type:       msgType,
-		Data:       msg.Data[:getLengthFromDLC(msg.DLC)],
-		DLC:        msg.DLC,
-		Channel:    p.Config.Channel,
-		IsExtended: msg.MsgType == PCAN_MESSAGE_EXTENDED,
+		ID:              gocan.MessageID(msg.ID),
+		TimeStamp:       bootTimeEpoch + micros/(1000*1000),
+		TimeStampMicros: bootTimeEpoch*1000*1000 + micros,
+		Type:            msgType,
+		Data:            msg.Data[:min(int(msg.DLC), len(msg.Data))], // a DLC of 9 to 15 is valid and means 8 bytes
+		DLC:             msg.DLC,
+		Channel:         p.Config.Channel,
+		IsExtended:      is(PCAN_MESSAGE_EXTENDED),
+		IsEcho:          is(PCAN_MESSAGE_ECHO),
 	}
 }
 
@@ -603,35 +604,6 @@ func evalRetval(status TPCANStatus, err error) error {
 		err = getFormattedError(status)
 	}
 	return err
-}
-
-// Convert a CAN DLC value into the actual data length of the CAN/CAN-FD frame.
-// dlc: A value between 0 and 15 (CAN and FD DLC range)
-// returns: The message length represented by the DLC
-func getLengthFromDLC(dlc uint8) int {
-
-	if dlc <= 8 {
-		return int(dlc)
-	} else if dlc >= 15 {
-		return LENGTH_DATA_CANFD_MESSAGE
-	} else {
-		switch dlc {
-		case 9:
-			return 12
-		case 10:
-			return 16
-		case 11:
-			return 20
-		case 12:
-			return 24
-		case 13:
-			return 32
-		case 14:
-			return 48
-		default:
-			return int(dlc)
-		}
-	}
 }
 
 // Convert the the actual data length of the CAN/CAN-FD into the frame CAN DLC value.
