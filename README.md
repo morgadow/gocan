@@ -165,6 +165,16 @@ type Bus interface {
   - Added `Message.TimeStampMicros` as `Message.TimeStamp` only contains full seconds, and `Message.IsEcho`
   - Fixed crash on received messages with a DLC above 8
 
+- v1.2.4:
+  - **Changed behavior:** `Send` returns an error for messages which can not be sent as given: more than 8 data bytes, too large IDs, invalid types or FD messages
+  - **Changed behavior:** `Send` returns `ErrListenOnly` if the bus state is PASSIVE, the message was silently dropped before
+  - **Changed behavior:** `NewPCANBus` returns an error if a setting of the config can not be applied
+  - `Send` supports remote frames, `Message.DLC` is the requested length
+  - Listen-only mode is activated before connecting, so a PASSIVE bus is never active
+  - Fixed frames being received although they are deactivated in the config, eg. the initial status frame
+  - `Shutdown` can be called multiple times
+  - Fixed `ChannelCondition` of channels used by PCAN-View, they are occupied
+
 ## Known Issues
 
 This section lists all known-issues, missing features and open bugs.

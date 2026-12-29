@@ -1,8 +1,10 @@
 package pcan
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
+	"sync/atomic"
 	"time"
 	"unsafe"
 
@@ -25,6 +27,8 @@ var (
 var (
 	ErrInvalidChannel  = errors.New("invalid channel selected")
 	ErrInvalidBaudRate = errors.New("invalid baudrate selected")
+	ErrInvalidBusState = errors.New("invalid bus state selected")
+	ErrListenOnly      = errors.New("sending is not possible as the bus state is PASSIVE")
 )
 
 // All available standard baud rates for PCAN Channels (defining custom is theoretically possible)
@@ -202,8 +206,19 @@ var CAN_FD_DLC = [...]uint8{0, 1, 2, 3, 4, 5, 6, 7, 8, 12, 16, 20, 24, 32, 48, 6
 type device interface {
 	ReadWithTimeout(timeout int) (TPCANStatus, *TPCANMsg, *TPCANTimestamp, error)
 	Write(msg *TPCANMsg) (TPCANStatus, error)
+	SetParameter(param TPCANParameter, val TPCANParameterValue) (TPCANStatus, error)
+	Reset() (TPCANStatus, error)
 	Uninitialize() (TPCANStatus, error)
 }
+
+// replaced in unit tests
+var (
+	loadAPI       = LoadAPI
+	setListenOnly = gopcan.SetListenOnly
+	openDevice    = func(p *pcanBus) (TPCANStatus, device, error) {
+		return gopcan.Initialize(p.Handle, p.Bitrate, p.HWType, p.IOPort, p.Interrupt)
+	}
+)
 
 // pcanBus PCAN BusIf capable of sending and reading CAN messages
 type pcanBus struct {
@@ -215,6 +230,7 @@ type pcanBus struct {
 	IOPort    uint32         // only for non plug´n´play devices and currently not used
 	Interrupt uint16         // only for non plug´n´play devices and currently not used
 	device    device
+	closed    atomic.Bool
 }
 
 // Convenient method for creating and initiating a pcanBus with multiple default parameters channel
@@ -226,7 +242,7 @@ func NewPCANBus(config *gocan.Config) (gocan.Bus, error) {
 	var ok = false
 
 	// load api if not done already
-	if err := LoadAPI(); err != nil {
+	if err := loadAPI(); err != nil {
 		return nil, err
 	}
 
@@ -240,6 +256,9 @@ func NewPCANBus(config *gocan.Config) (gocan.Bus, error) {
 		}
 		if baud, ok = IntToBaudrate[config.BaudRate]; !ok {
 			return nil, ErrInvalidBaudRate
+		}
+		if config.BusState != gocan.ACTIVE && config.BusState != gocan.PASSIVE {
+			return nil, ErrInvalidBusState
 		}
 
 		newBus := &pcanBus{
@@ -256,18 +275,7 @@ func NewPCANBus(config *gocan.Config) (gocan.Bus, error) {
 			return nil, err
 		}
 
-		// set bus parameter depending on config
-		var states = map[gocan.BusState]TPCANParameterValue{gocan.ACTIVE: PCAN_PARAMETER_OFF, gocan.PASSIVE: PCAN_PARAMETER_ON}
-		SetParameter(newBus.Handle, PCAN_LISTEN_ONLY, states[config.BusState])
-
-		// setting for receiving functions
-		var conv = map[bool]TPCANParameterValue{false: PCAN_PARAMETER_OFF, true: PCAN_PARAMETER_ON}
-		SetParameter(newBus.Handle, PCAN_ALLOW_STATUS_FRAMES, conv[config.RecvStatusFrames])
-		SetParameter(newBus.Handle, PCAN_ALLOW_RTR_FRAMES, conv[config.RecvRTRFrames])
-		SetParameter(newBus.Handle, PCAN_ALLOW_ERROR_FRAMES, conv[config.RecvErrorFrames])
-		SetParameter(newBus.Handle, PCAN_ALLOW_ECHO_FRAMES, conv[config.RecvEchoFrames])
-
-		return newBus, err
+		return newBus, nil
 	}
 }
 
@@ -278,12 +286,56 @@ func (p *pcanBus) Initialize() error {
 		return errors.New("pcan FD not implemented")
 	}
 
-	status, device, err := gopcan.Initialize(p.Handle, p.Bitrate, p.HWType, p.IOPort, p.Interrupt)
+	// has to be set before opening the channel to never be active on the bus
+	passive := p.Config.BusState == gocan.PASSIVE
+	status, err := setListenOnly(p.Handle, passive)
+	if err != nil {
+		return err
+	}
+	if passive && status != PCAN_ERROR_OK { // channels without support for listen-only are always active, eg. LAN devices
+		return fmt.Errorf("could not activate listen-only mode: %w", getFormattedError(status))
+	}
+
+	status, device, err := openDevice(p)
 	if err := evalRetval(status, err); err != nil {
 		return err
 	}
+	if err := configureDevice(device, &p.Config); err != nil {
+		_, _ = device.Uninitialize()
+		return err
+	}
 	p.device = device
+	p.closed.Store(false)
 	return nil
+}
+
+// configureDevice selects the received types of frames
+func configureDevice(device device, config *gocan.Config) error {
+	for _, setting := range []struct {
+		name   string
+		param  TPCANParameter
+		enable bool
+	}{
+		{"status frames", PCAN_ALLOW_STATUS_FRAMES, config.RecvStatusFrames},
+		{"RTR frames", PCAN_ALLOW_RTR_FRAMES, config.RecvRTRFrames},
+		{"error frames", PCAN_ALLOW_ERROR_FRAMES, config.RecvErrorFrames},
+		{"echo frames", PCAN_ALLOW_ECHO_FRAMES, config.RecvEchoFrames},
+	} {
+		val := PCAN_PARAMETER_OFF
+		if setting.enable {
+			val = PCAN_PARAMETER_ON
+		}
+		status, err := device.SetParameter(setting.param, val)
+		if status == PCAN_ERROR_ILLPARAMTYPE && err == nil && !setting.enable {
+			continue // not supported by the device, so there is nothing to deactivate
+		}
+		if err := evalRetval(status, err); err != nil {
+			return fmt.Errorf("could not configure receiving of %s: %w", setting.name, err)
+		}
+	}
+
+	// remove frames which were received before they have been deactivated, eg. the initial status frame
+	return evalRetval(device.Reset())
 }
 
 // Returns message from PCANStandardBus
@@ -361,21 +413,54 @@ func (p *pcanBus) convertMessage(msg *TPCANMsg, timestamp *TPCANTimestamp) *goca
 	}
 }
 
-// Sends message over PCAN channel
+// Sends message over PCAN channel. Data and remote frames can be sent.
+// The DLC is only used for remote frames, which request data of this length but do not contain any
 func (p *pcanBus) Send(msg *gocan.Message) error {
+	if p.Config.BusState == gocan.PASSIVE {
+		return ErrListenOnly // the driver does not report an error in this case
+	}
+	rawMsg, err := toRawMessage(msg)
+	if err != nil {
+		return err
+	}
+	return evalRetval(p.device.Write(rawMsg))
+}
 
-	msgType := PCAN_MESSAGE_STANDARD
+// toRawMessage validates and converts a message to be sent
+func toRawMessage(msg *gocan.Message) (*TPCANMsg, error) {
+	if msg == nil {
+		return nil, errors.New("can not send message: message is nil")
+	}
+	if msg.IsFD {
+		return nil, errors.New("can not send message: CAN FD is not implemented")
+	}
+
+	rawMsg := &TPCANMsg{ID: TPCANMsgID(msg.ID), MsgType: PCAN_MESSAGE_STANDARD}
+	maxID := gocan.MessageID(0x7FF)
 	if msg.IsExtended {
-		msgType = PCAN_MESSAGE_EXTENDED
+		rawMsg.MsgType = PCAN_MESSAGE_EXTENDED
+		maxID = 0x1FFFFFFF
 	}
-	var pcanMsg = TPCANMsg{
-		ID:      TPCANMsgID(msg.ID),
-		MsgType: msgType,
-		DLC:     getDLCFromLength(len(msg.Data)),
+	if msg.ID > maxID {
+		return nil, fmt.Errorf("can not send message: ID 0x%X exceeds 0x%X", uint32(msg.ID), uint32(maxID))
 	}
-	copy(pcanMsg.Data[:], msg.Data)
 
-	return evalRetval(p.device.Write(&pcanMsg))
+	switch msg.Type {
+	case gocan.DataFrame:
+		if len(msg.Data) > LENGTH_DATA_CAN_MESSAGE {
+			return nil, fmt.Errorf("can not send message: got %d data bytes, maximum is %d", len(msg.Data), LENGTH_DATA_CAN_MESSAGE)
+		}
+		rawMsg.DLC = uint8(copy(rawMsg.Data[:], msg.Data))
+	case gocan.RemoteFrame:
+		if msg.DLC > LENGTH_DATA_CAN_MESSAGE {
+			return nil, fmt.Errorf("can not send message: DLC %d exceeds %d", msg.DLC, LENGTH_DATA_CAN_MESSAGE)
+		}
+		rawMsg.MsgType |= PCAN_MESSAGE_RTR
+		rawMsg.DLC = msg.DLC
+	default:
+		return nil, fmt.Errorf("can not send message: invalid message type %d", msg.Type)
+	}
+	return rawMsg, nil
 }
 
 // Convenient function to check PCANStandardBus for PCAN_ERROR_OK Status, other bus errors are ignored
@@ -463,8 +548,12 @@ func (p *pcanBus) Reset() error {
 	return evalRetval(state, err)
 }
 
-// Shuts channel down and closes connection
+// Shuts channel down and closes connection. Does nothing if this was done before.
+// Note: Messages which are not transmitted yet might be lost
 func (p *pcanBus) Shutdown() error {
+	if !p.closed.CompareAndSwap(false, true) {
+		return nil
+	}
 	return evalRetval(p.device.Uninitialize())
 }
 
@@ -478,42 +567,32 @@ func (p *pcanBus) SetLEDState(ledState bool) error {
 	return evalRetval(state, err)
 }
 
-// Returns the channel condition as a level for availablity
+// Deprecated: Use ChannelCondition
 func (p *pcanBus) ChannelCondition2() (gocan.ChannelCondition, error) {
-	var cond gocan.ChannelCondition = gocan.Invalid
-	state, val, err := GetParameter(p.Handle, PCAN_CHANNEL_CONDITION)
-
-	condition := TPCANCHannelCondition(val)
-	if (condition & PCAN_CHANNEL_AVAILABLE) == PCAN_CHANNEL_AVAILABLE {
-		cond = gocan.Available
-	} else if (condition & PCAN_CHANNEL_OCCUPIED) == PCAN_CHANNEL_OCCUPIED {
-		cond = gocan.Occupied
-	} else if (condition & PCAN_CHANNEL_PCANVIEW) == PCAN_CHANNEL_PCANVIEW {
-		cond = gocan.Occupied
-	} else if (condition & PCAN_CHANNEL_UNAVAILABLE) == PCAN_CHANNEL_UNAVAILABLE {
-		cond = gocan.Unavailable
-	}
-
-	return cond, evalRetval(state, err)
+	return p.ChannelCondition()
 }
 
 // Returns the channel condition as a level for availablity
+// Note: Channels used by PCAN-View are occupied, although a connection with the same baud rate is possible
 func (p *pcanBus) ChannelCondition() (gocan.ChannelCondition, error) {
-	var buf uint32
-	var cond gocan.ChannelCondition = gocan.Invalid
-	state, err := GetValue(p.Handle, PCAN_CHANNEL_CONDITION, unsafe.Pointer(&buf), uint32(unsafe.Sizeof(buf)))
-
-	if (buf & uint32(PCAN_CHANNEL_AVAILABLE)) == uint32(PCAN_CHANNEL_AVAILABLE) {
-		cond = gocan.Available
-	} else if (buf & uint32(PCAN_CHANNEL_OCCUPIED)) == uint32(PCAN_CHANNEL_OCCUPIED) {
-		cond = gocan.Occupied
-	} else if (buf & uint32(PCAN_CHANNEL_PCANVIEW)) == uint32(PCAN_CHANNEL_PCANVIEW) {
-		cond = gocan.Occupied
-	} else if (buf & uint32(PCAN_CHANNEL_UNAVAILABLE)) == uint32(PCAN_CHANNEL_UNAVAILABLE) {
-		cond = gocan.Unavailable
+	status, val, err := GetParameter(p.Handle, PCAN_CHANNEL_CONDITION)
+	if err := evalRetval(status, err); err != nil {
+		return gocan.Invalid, err
 	}
+	return toChannelCondition(TPCANCHannelCondition(val)), nil
+}
 
-	return cond, evalRetval(state, err)
+func toChannelCondition(condition TPCANCHannelCondition) gocan.ChannelCondition {
+	switch condition {
+	case PCAN_CHANNEL_UNAVAILABLE:
+		return gocan.Unavailable
+	case PCAN_CHANNEL_AVAILABLE:
+		return gocan.Available
+	case PCAN_CHANNEL_OCCUPIED, PCAN_CHANNEL_PCANVIEW:
+		return gocan.Occupied
+	default:
+		return gocan.Invalid
+	}
 }
 
 // Starts recording a trace on given path with a max file size in MB
@@ -576,21 +655,11 @@ func getFormattedError(status TPCANStatus) error {
 	}
 
 	ret, buffer, err := GetErrorText(status, StandardLanguage)
-	if err != nil {
-		return err
+	if err != nil || ret != PCAN_ERROR_OK {
+		return fmt.Errorf("pcan error 0x%X", uint32(status))
 	}
-	if ret != PCAN_ERROR_OK {
-		return fmt.Errorf("could not retrieve error text for pcan error %v", status)
-	}
-
-	var numBytes = 0
-	for i, b := range buffer {
-		if b == 0 {
-			numBytes = i
-			break
-		}
-	}
-	return errors.New(string(buffer[:numBytes]))
+	text, _, _ := bytes.Cut(buffer[:], []byte{0})
+	return errors.New(string(text))
 }
 
 // helper function handles the API return bus state and error and evaluates final error
@@ -604,21 +673,4 @@ func evalRetval(status TPCANStatus, err error) error {
 		err = getFormattedError(status)
 	}
 	return err
-}
-
-// Convert the the actual data length of the CAN/CAN-FD into the frame CAN DLC value.
-// length: Length in number of bytes (0-64). Only supported until MaxLengthDataCANFDMessage!
-// returns: The message length represented by the DLC
-func getDLCFromLength(length int) uint8 {
-
-	if length <= 8 {
-		return uint8(length)
-	}
-
-	for dlc, nofBytes := range CAN_FD_DLC {
-		if nofBytes >= uint8(length) {
-			return uint8(dlc)
-		}
-	}
-	return 15 // max DLC possible in a CAN FD message
 }
