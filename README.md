@@ -154,6 +154,12 @@ type Bus interface {
   - Fixed trace paths with special characters like umlauts, the directory has to exist
   - Package can be built on all platforms, the PCAN driver is only supported on windows
 
+- v1.2.2:
+  - **Changed behavior:** `Recv` returns an error if reading fails, eg. after `Shutdown` or in bus-off state. Before, it returned an empty message with ID 0 without an error or never returned
+  - Fixed `ReadBuffer` running endlessly if reading fails, it returns the messages read so far and an error
+  - Fixed `Recv` exceeding its timeout
+  - Bus warnings reported together with a message or by the error counters are no reading errors, use `Status` to check for them
+
 ## Known Issues
 
 This section lists all known-issues, missing features and open bugs.

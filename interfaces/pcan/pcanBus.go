@@ -3,6 +3,7 @@ package pcan
 import (
 	"errors"
 	"fmt"
+	"time"
 	"unsafe"
 
 	"github.com/morgadow/gocan"
@@ -197,6 +198,13 @@ var ChannelToString = map[TPCANHandle]string{
 // List of valid data lengths for a CAN FD message
 var CAN_FD_DLC = [...]uint8{0, 1, 2, 3, 4, 5, 6, 7, 8, 12, 16, 20, 24, 32, 48, 64}
 
+// device is an open channel of gopcan, replaced in unit tests
+type device interface {
+	ReadWithTimeout(timeout int) (TPCANStatus, *TPCANMsg, *TPCANTimestamp, error)
+	Write(msg *TPCANMsg) (TPCANStatus, error)
+	Uninitialize() (TPCANStatus, error)
+}
+
 // pcanBus PCAN BusIf capable of sending and reading CAN messages
 type pcanBus struct {
 	Config    gocan.Config
@@ -206,7 +214,7 @@ type pcanBus struct {
 	HWType    TPCANType      // only for non plug´n´play devices and currently not used
 	IOPort    uint32         // only for non plug´n´play devices and currently not used
 	Interrupt uint16         // only for non plug´n´play devices and currently not used
-	device    *gopcan.TPCANBus
+	device    device
 }
 
 // Convenient method for creating and initiating a pcanBus with multiple default parameters channel
@@ -280,13 +288,49 @@ func (p *pcanBus) Initialize() error {
 
 // Returns message from PCANStandardBus
 // timeout: Timeout for receiving message from CAN bus in milliseconds (if set below zero, no timeout is set)
+// Note: Returns nil without an error if no message was received during the timeout
 func (p *pcanBus) Recv(timeout int) (*gocan.Message, error) {
+	start := time.Now()
+	remaining := timeout
+	for {
+		msg, empty, err := p.read(remaining)
+		if msg != nil || empty || err != nil {
+			return msg, err
+		}
 
-	_, msg, timestamp, err := p.device.ReadWithTimeout(timeout)
-	if err != nil || msg == nil {
-		return nil, err
+		// a bus state was reported without a message, keep on waiting
+		if timeout >= 0 {
+			remaining = timeout - int(time.Since(start).Milliseconds())
+			if remaining <= 0 {
+				return nil, nil
+			}
+		}
+		time.Sleep(time.Millisecond)
 	}
-	return p.convertMessage(msg, timestamp), nil
+}
+
+// read reads a single message. If there is none, empty indicates that the receive queue is empty.
+//
+// The driver also reports the state of the bus when reading, which is no reading error and can be retrieved by Status():
+//   - Together with a message, the state is ignored and the message returned.
+//   - Without a message, error counter warnings and invalid frames on the bus are ignored, as the controller recovers from them.
+//   - All other states like bus-off, lost messages or a closed channel are returned as error.
+func (p *pcanBus) read(timeout int) (msg *gocan.Message, empty bool, err error) {
+	const recoverable = PCAN_ERROR_BUSLIGHT | PCAN_ERROR_BUSHEAVY | PCAN_ERROR_BUSPASSIVE | PCAN_ERROR_ILLDATA
+
+	status, rawMsg, timestamp, err := p.device.ReadWithTimeout(timeout)
+	switch {
+	case err != nil:
+		return nil, false, err
+	case rawMsg != nil:
+		return p.convertMessage(rawMsg, timestamp), false, nil
+	case status&PCAN_ERROR_QRCVEMPTY != 0:
+		return nil, true, nil
+	case status&^recoverable == 0:
+		return nil, false, nil
+	default:
+		return nil, false, evalRetval(status, nil)
+	}
 }
 
 // Converts a message of the driver
@@ -352,15 +396,27 @@ func (p *pcanBus) State() gocan.BusState {
 
 // Reads from device buffer until it has no more messages stored with an optional message limit
 // If limit is set to zero, no limit will will be used
+// Note: If reading fails, the messages read so far are returned together with the error
 func (p *pcanBus) ReadBuffer(limit uint16) ([]gocan.Message, error) {
-
 	var msgs []gocan.Message
 
-	rawMsgs, timestamps, err := p.device.ReadFullBuffer(int(limit))
-	for i := range rawMsgs {
-		msgs = append(msgs, *p.convertMessage(&rawMsgs[i], &timestamps[i]))
+	withoutMsg := 0 // reads without a message in a row, limited to never loop endlessly on a disturbed bus
+	for (limit == 0 || len(msgs) < int(limit)) && withoutMsg < 10 {
+		msg, empty, err := p.read(0)
+		if err != nil {
+			return msgs, err
+		}
+		if empty {
+			break
+		}
+		if msg == nil {
+			withoutMsg++
+			continue
+		}
+		withoutMsg = 0
+		msgs = append(msgs, *msg)
 	}
-	return msgs, err
+	return msgs, nil
 }
 
 // Retrieves a TPCANParameter value from channel or device (only work for simple parameters)
