@@ -145,6 +145,15 @@ type Bus interface {
   - Updated test functions
   - Updated readme with compatibility hint
 
+- v1.2.1:
+  - PCAN driver access is now provided by [gopcan](https://github.com/morgadow/gopcan), names and signatures in `interfaces/pcan` are unchanged
+  - Fixed list of available channels being empty although an adapter is connected
+  - Fixed `FILE_NOT_FOUND` and other false errors, eg. in `Shutdown`
+  - Fixed `SetFilter` blocking all messages, the range is validated now
+  - Fixed `LookUpChannel` and `AttachedChannels_Extended`
+  - Fixed trace paths with special characters like umlauts, the directory has to exist
+  - Package can be built on all platforms, the PCAN driver is only supported on windows
+
 ## Known Issues
 
 This section lists all known-issues, missing features and open bugs.

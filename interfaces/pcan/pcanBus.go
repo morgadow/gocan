@@ -3,19 +3,16 @@ package pcan
 import (
 	"errors"
 	"fmt"
-	"log"
-	"syscall"
-	"time"
 	"unsafe"
 
 	"github.com/morgadow/gocan"
+	gopcan "github.com/morgadow/gopcan/pcan"
 )
 
 // defines and singleton values
 const StandardLanguage = LanguageNeutral // selected language for error messages
 const PositionStateInDataStatusFrame = 3 // position of TPCANStatus inside a StatusFrame message
 var bootTimeEpoch uint64 = 0             // Message epoch time / TODO implement this to be not zero but the correct epoch time (datasheet or maybe python implementation)
-var hasEvents = true                     // indicates if WaitForSingleObject can be used to reduce CPU load while waiting for messages /
 
 var (
 	PCAN_DEFAULT_HW_TYPE   TPCANType = PCAN_TYPE_ISA // Default hardware type for a plug-n-play channel
@@ -209,7 +206,7 @@ type pcanBus struct {
 	HWType    TPCANType      // only for non plug´n´play devices and currently not used
 	IOPort    uint32         // only for non plug´n´play devices and currently not used
 	Interrupt uint16         // only for non plug´n´play devices and currently not used
-	recvEvent syscall.Handle
+	device    *gopcan.TPCANBus
 }
 
 // Convenient method for creating and initiating a pcanBus with multiple default parameters channel
@@ -221,11 +218,8 @@ func NewPCANBus(config *gocan.Config) (gocan.Bus, error) {
 	var ok = false
 
 	// load api if not done already
-	if !apiLoaded {
-		err := LoadAPI()
-		if err != nil {
-			return nil, err
-		}
+	if err := LoadAPI(); err != nil {
+		return nil, err
 	}
 
 	// create bus
@@ -272,42 +266,15 @@ func NewPCANBus(config *gocan.Config) (gocan.Bus, error) {
 // Initializes PCANStandardBus channel
 func (p *pcanBus) Initialize() error {
 
-	var ret = PCAN_ERROR_UNKNOWN
-	var err error = nil
-
 	if p.Config.IsFD {
 		return errors.New("pcan FD not implemented")
-	} else {
-		ret, err = Initialize(p.Handle, p.Bitrate, p.HWType, p.IOPort, p.Interrupt)
-		err = evalRetval(ret, err)
-		if err != nil {
-			return err
-		}
 	}
 
-	// prepare WaitForSingleObject implementation when waiting for CAN messages (currently only windows support)
-	p.recvEvent = 0
-	if hasEvents {
-		modkernel32, errLoad := syscall.LoadLibrary("kernel32.dll")
-		procCreateEvent, errOpen := syscall.GetProcAddress(modkernel32, "CreateEventW")
-		if errLoad == nil && errOpen == nil && procCreateEvent != 0 {
-			r0, _, errno := syscall.SyscallN(procCreateEvent)
-			if errno == 0 && r0 != 0 && syscall.Handle(r0) != syscall.InvalidHandle {
-				p.recvEvent = syscall.Handle(r0)
-				retVal, errVal := SetParameter(p.Handle, PCAN_RECEIVE_EVENT, TPCANParameterValue(r0))
-				if retVal != PCAN_ERROR_OK || errVal != nil {
-					hasEvents = false
-					_ = syscall.CloseHandle(p.recvEvent)
-					p.recvEvent = 0
-				}
-			}
-		}
-		// just for safety
-		if p.recvEvent == 0 || p.recvEvent == syscall.InvalidHandle {
-			hasEvents = false
-		}
+	status, device, err := gopcan.Initialize(p.Handle, p.Bitrate, p.HWType, p.IOPort, p.Interrupt)
+	if err := evalRetval(status, err); err != nil {
+		return err
 	}
-
+	p.device = device
 	return nil
 }
 
@@ -315,149 +282,55 @@ func (p *pcanBus) Initialize() error {
 // timeout: Timeout for receiving message from CAN bus in milliseconds (if set below zero, no timeout is set)
 func (p *pcanBus) Recv(timeout int) (*gocan.Message, error) {
 
-	var ret = PCAN_ERROR_UNKNOWN
-	var msg *gocan.Message = nil
-	var err error = nil
-
-	// timeout handling: a negative timeout sets timeout to infinity
-	if timeout < 0 {
-		timeout = syscall.INFINITE
+	_, msg, timestamp, err := p.device.ReadWithTimeout(timeout)
+	if err != nil || msg == nil {
+		return nil, err
 	}
-	var timeoutU32 = uint32(timeout)
-	startTime := time.Now().UnixNano() / int64(time.Millisecond)
-	endTime := startTime + int64(timeout)
-
-	// receive message
-	for msg == nil {
-		ret, msg, err = p.recvSingleMessage()
-		if ret == PCAN_ERROR_QRCVEMPTY {
-			if hasEvents {
-				val, errWait := syscall.WaitForSingleObject(p.recvEvent, timeoutU32)
-				switch val {
-				case syscall.WAIT_OBJECT_0:
-					break
-				case syscall.WAIT_FAILED:
-					return nil, errWait
-				case syscall.WAIT_TIMEOUT:
-					return nil, errWait
-				default:
-					return nil, errWait
-				}
-			} else {
-				// timeout handling
-				if time.Now().UnixNano()/int64(time.Millisecond) > endTime {
-					return nil, err
-				}
-				time.Sleep(250 * time.Microsecond)
-			}
-		}
-	}
-
-	return msg, err
+	return p.convertMessage(msg, timestamp), nil
 }
 
-// Reads single message from PCAN CAN gocan.
-func (p *pcanBus) recvSingleMessage() (TPCANStatus, *gocan.Message, error) {
-
-	var newMsg gocan.Message
+// Converts a message of the driver
+func (p *pcanBus) convertMessage(msg *TPCANMsg, timestamp *TPCANTimestamp) *gocan.Message {
 	var msgType gocan.MessageType
-	var ret = PCAN_ERROR_UNKNOWN
-	var msg TPCANMsg
-	var msgFD TPCANMsgFD
-	var timestamp TPCANTimestamp
-	var timestampFD TPCANTimestampFD
-	var rxData []byte              // buffer for uniform handling FD or std messages
-	var rxMsgType TPCANMessageType // buffer for uniform handling FD or std messages
-	var rxTimeStamp uint64         // buffer for uniform handling FD or std messages
-	var rxDLC uint8                // buffer for uniform handling FD or std messages
-	var err error = nil
-
-	// receive single message, already converted to gocan.Message
-	if p.Config.IsFD {
-		ret, msgFD, timestampFD, err = ReadFD(p.Handle)
-		if err != nil || ret == PCAN_ERROR_QRCVEMPTY {
-			return ret, nil, err
-		}
-		rxDLC = msgFD.DLC
-		rxMsgType = msgFD.MsgType
-		rxTimeStamp = bootTimeEpoch + uint64(timestampFD)/(1000.0*1000.0)
-		rxData = msgFD.Data[:getLengthFromDLC(rxDLC)] // only return the suggested message length, even if full message is held in buffer with up to 64 byte
-	} else {
-		ret, msg, timestamp, err = Read(p.Handle)
-
-		if err != nil || ret == PCAN_ERROR_QRCVEMPTY {
-			return ret, nil, err
-		}
-
-		rxDLC = msg.DLC
-		rxMsgType = msg.MsgType
-		rxTimeStamp = bootTimeEpoch + ((uint64(timestamp.Micros) + 1000*uint64(timestamp.Millis) + uint64(0x100000000)*1000*uint64(timestamp.MillisOverflow)) / (1000.0 * 1000.0))
-		rxData = msg.Data[:getLengthFromDLC(rxDLC)] // only return the suggested message length, even if full message is held in buffer with 8 byte
-	}
 
 	// determine message frame type
-	switch rxMsgType {
-	case PCAN_MESSAGE_STANDARD, PCAN_MESSAGE_EXTENDED, PCAN_MESSAGE_FD:
+	switch msg.MsgType {
+	case PCAN_MESSAGE_STANDARD, PCAN_MESSAGE_EXTENDED:
 		msgType = gocan.DataFrame
 	case PCAN_MESSAGE_RTR:
 		msgType = gocan.RemoteFrame
 	case PCAN_MESSAGE_ERRFRAME, PCAN_MESSAGE_STATUS:
 		msgType = gocan.ErrorFrame
-	case PCAN_MESSAGE_BRS:
-		msgType = gocan.FDBitRateSwitchFrame
-	case PCAN_MESSAGE_ESI:
-		msgType = gocan.FDErrorStateIndicator
 	}
 
-	// save message data
-	newMsg = gocan.Message{
+	micros := uint64(timestamp.Micros) + 1000*uint64(timestamp.Millis) + 0x100000000*1000*uint64(timestamp.MillisOverflow)
+
+	return &gocan.Message{
 		ID:         gocan.MessageID(msg.ID),
-		TimeStamp:  rxTimeStamp,
+		TimeStamp:  bootTimeEpoch + micros/(1000*1000),
 		Type:       msgType,
-		Data:       rxData,
-		DLC:        rxDLC,
+		Data:       msg.Data[:getLengthFromDLC(msg.DLC)],
+		DLC:        msg.DLC,
 		Channel:    p.Config.Channel,
-		IsFD:       rxMsgType == PCAN_MESSAGE_FD || rxMsgType == PCAN_MESSAGE_ESI || rxMsgType == PCAN_MESSAGE_BRS,
-		IsExtended: rxMsgType == PCAN_MESSAGE_EXTENDED,
+		IsExtended: msg.MsgType == PCAN_MESSAGE_EXTENDED,
 	}
-
-	return ret, &newMsg, nil
 }
 
 // Sends message over PCAN channel
 func (p *pcanBus) Send(msg *gocan.Message) error {
 
-	var ret = PCAN_ERROR_UNKNOWN
-	var err error = nil
-
-	// CAN FD copy to CAN FD message and send
-	if p.Config.IsFD {
-		var pcanMsg = TPCANMsgFD{
-			ID:      TPCANMsgID(msg.ID),
-			MsgType: TPCANMessageType(msg.Type),
-			DLC:     uint8(len(msg.Data)),
-		}
-		copy(pcanMsg.Data[:], msg.Data)
-
-		ret, err = WriteFD(p.Handle, pcanMsg)
-
-		// Standard CAN copy to CAN message and send
-	} else {
-		msgType := PCAN_MESSAGE_STANDARD
-		if msg.IsExtended {
-			msgType = PCAN_MESSAGE_EXTENDED
-		}
-		var pcanMsg = TPCANMsg{
-			ID:      TPCANMsgID(msg.ID),
-			MsgType: msgType,
-			DLC:     getDLCFromLength(len(msg.Data)),
-		}
-		copy(pcanMsg.Data[:], msg.Data)
-
-		ret, err = Write(p.Handle, pcanMsg)
+	msgType := PCAN_MESSAGE_STANDARD
+	if msg.IsExtended {
+		msgType = PCAN_MESSAGE_EXTENDED
 	}
+	var pcanMsg = TPCANMsg{
+		ID:      TPCANMsgID(msg.ID),
+		MsgType: msgType,
+		DLC:     getDLCFromLength(len(msg.Data)),
+	}
+	copy(pcanMsg.Data[:], msg.Data)
 
-	return evalRetval(ret, err)
+	return evalRetval(p.device.Write(&pcanMsg))
 }
 
 // Convenient function to check PCANStandardBus for PCAN_ERROR_OK Status, other bus errors are ignored
@@ -481,24 +354,13 @@ func (p *pcanBus) State() gocan.BusState {
 // If limit is set to zero, no limit will will be used
 func (p *pcanBus) ReadBuffer(limit uint16) ([]gocan.Message, error) {
 
-	var ret = PCAN_ERROR_UNKNOWN
-	var msg *gocan.Message
-	var err error = nil
 	var msgs []gocan.Message
 
-	// read until buffer empty is returned
-	for {
-		ret, msg, err = p.recvSingleMessage()
-		if ret == PCAN_ERROR_QRCVEMPTY {
-			return msgs, err
-		}
-		if msg != nil {
-			msgs = append(msgs, *msg)
-			if limit != 0 && len(msgs) >= int(limit) {
-				return msgs, err
-			}
-		}
+	rawMsgs, timestamps, err := p.device.ReadFullBuffer(int(limit))
+	for i := range rawMsgs {
+		msgs = append(msgs, *p.convertMessage(&rawMsgs[i], &timestamps[i]))
 	}
+	return msgs, err
 }
 
 // Retrieves a TPCANParameter value from channel or device (only work for simple parameters)
@@ -546,11 +408,7 @@ func (p *pcanBus) Reset() error {
 
 // Shuts channel down and closes connection
 func (p *pcanBus) Shutdown() error {
-	state, err := Uninitialize(p.Handle)
-	if p.recvEvent != 0 {
-		_ = syscall.CloseHandle(p.recvEvent)
-	}
-	return evalRetval(state, err)
+	return evalRetval(p.device.Uninitialize())
 }
 
 // Turn on or off flashing of the device's LED for physical identification purposes
@@ -602,50 +460,11 @@ func (p *pcanBus) ChannelCondition() (gocan.ChannelCondition, error) {
 }
 
 // Starts recording a trace on given path with a max file size in MB
+// filePath: existing directory in which the trace files are created
 // maxFileSize: trace file is splitted in files with this maximum size of file in MB; set to zero to have a infinite large trace file (max is 100 MB)
 // Note: A trace file only gets filled if the Recv() function is called!
 func (p *pcanBus) TraceStart(filePath string, maxFileSize uint32) error {
-
-	if maxFileSize > MAX_TRACE_FILE_SIZE_ACCEPTED {
-		return fmt.Errorf("maximum size of a trace file is %v MB", MAX_TRACE_FILE_SIZE_ACCEPTED)
-	}
-
-	// configure trace configuration (only file size is set, the other options are always used)
-	cfg := TRACE_FILE_DATE | TRACE_FILE_TIME | TRACE_FILE_OVERWRITE
-	if maxFileSize > 0 {
-		cfg |= TRACE_FILE_SEGMENTED
-	} else {
-		cfg |= TRACE_FILE_SINGLE
-	}
-	state, err := SetParameter(p.Handle, PCAN_TRACE_CONFIGURE, TPCANParameterValue(cfg))
-	if err != nil || state != PCAN_ERROR_OK {
-		return evalRetval(state, err)
-	}
-	if maxFileSize > 0 {
-		state, err := SetValue(p.Handle, PCAN_TRACE_SIZE, unsafe.Pointer(&maxFileSize), 4)
-		if err != nil || state != PCAN_ERROR_OK {
-			return evalRetval(state, err)
-		}
-	}
-
-	// configure trace file path
-	if len(filePath) > MAX_LENGHT_STRING_BUFFER {
-		return fmt.Errorf("filepath exceeds max length of %v", MAX_LENGHT_STRING_BUFFER)
-	}
-
-	// convert path to a fixed buffer size as pcan wants it that way
-	var buffer [MAX_LENGHT_STRING_BUFFER]byte
-	for i := range filePath {
-		buffer[i] = byte(filePath[i])
-	}
-	state, err = SetValue(p.Handle, PCAN_TRACE_LOCATION, unsafe.Pointer(&buffer), uint32(unsafe.Sizeof(buffer)))
-	if err != nil || state != PCAN_ERROR_OK {
-		return evalRetval(state, err)
-	}
-
-	// start tracing
-	state, err = SetParameter(p.Handle, PCAN_TRACE_STATUS, PCAN_PARAMETER_ON)
-	return evalRetval(state, err)
+	return evalRetval(channelBus(p.Handle).StartTrace(filePath, maxFileSize))
 }
 
 // Stops recording currently running trace
@@ -656,55 +475,23 @@ func (p *pcanBus) TraceStop() error {
 
 // Uninitializes all PCAN Channels initialized by CAN_Initialize
 func ShutdownAllHandles() error {
-	state, err := Uninitialize(PCAN_NONEBUS)
-	return evalRetval(state, err)
+	return evalRetval(gopcan.ShutdownAllHandles())
 }
 
-// Returns list of all existing PCAN channels on a system in a single call, regardless of their current availability
+// Returns the handles of all channels which are attached to the system, including channels which are already in use
 func AttachedChannels() ([]TPCANHandle, error) {
-	posChannels := [...]TPCANHandle{PCAN_USBBUS1, PCAN_USBBUS2, PCAN_USBBUS3, PCAN_USBBUS4,
-		PCAN_USBBUS5, PCAN_USBBUS6, PCAN_USBBUS7, PCAN_USBBUS8,
-		PCAN_USBBUS9, PCAN_USBBUS10, PCAN_USBBUS11, PCAN_USBBUS12,
-		PCAN_USBBUS13, PCAN_USBBUS14, PCAN_USBBUS15, PCAN_USBBUS16}
-	attachedChannels := []TPCANHandle{}
-
-	// iterate through channels and check for every channel if available
-	for i := range posChannels {
-		state, cond, err := GetParameter(posChannels[i], PCAN_CHANNEL_CONDITION)
-		if state != PCAN_ERROR_OK || err != nil {
-			return nil, err
-		}
-		if cond == TPCANParameterValue(PCAN_CHANNEL_AVAILABLE) ||
-			cond == TPCANParameterValue(PCAN_CHANNEL_OCCUPIED) ||
-			cond == TPCANParameterValue(PCAN_CHANNEL_PCANVIEW) {
-			attachedChannels = append(attachedChannels, posChannels[i])
-		}
-	}
-
-	return attachedChannels, nil
+	return gopcan.AttachedChannels()
 }
 
-// Returns list of all existing PCAN channels on a system in a single call, regardless of their current availability
-// TODO This function is not working correctly, as the given information does not matched connected hardware, use AttachedChannels instead
+// Returns information about all existing PCAN channels on a system in a single call, regardless of their current availability
 func AttachedChannels_Extended() ([]TPCANChannelInformation, error) {
-	log.Fatalf("This function is not working correctly, as the given information does not matched connected hardware, use AttachedChannels instead!") // TODO
-
-	count, err := AttachedChannelsCount()
-	if err != nil || count == 0 { // size calculation not possible with a slice len of 0
-		return nil, err
-	}
-
-	buf := make([]TPCANChannelInformation, count)
-	size := uintptr(len(buf)) * unsafe.Sizeof(buf[0])
-	state, err := GetValue(PCAN_NONEBUS, PCAN_ATTACHED_CHANNELS, unsafe.Pointer(&buf[0]), uint32(size))
-
-	return buf, evalRetval(state, err)
+	return gopcan.AttachedChannels_Extended()
 }
 
-// Returns list of all existing PCAN channels on a system in a single call, regardless of their current availability
+// Returns the names of all channels which are attached to the system, including channels which are already in use
 func AttachedChannelsNames() ([]string, error) {
 	channels, err := AttachedChannels()
-	if err != nil { // size calculation not possible with a slice len of 0
+	if err != nil {
 		return nil, err
 	}
 
@@ -716,14 +503,10 @@ func AttachedChannelsNames() ([]string, error) {
 	return names, nil
 }
 
-// Gets information about all existing PCAN channels on a system in a single call, regardless of their current availability.
+// Returns the amount of PCAN channels existing on a system, regardless of their current availability
 func AttachedChannelsCount() (uint32, error) {
-	var channelCount uint32
-	ret, err := GetValue(PCAN_NONEBUS, PCAN_ATTACHED_CHANNELS_COUNT, unsafe.Pointer(&channelCount), uint32(unsafe.Sizeof(channelCount)))
-	if err != nil {
-		return channelCount, err
-	}
-	return channelCount, getFormattedError(ret)
+	status, count, err := gopcan.AttachedChannelsCount()
+	return count, evalRetval(status, err)
 }
 
 // Uses the API function to get string description for any TPCANStatus

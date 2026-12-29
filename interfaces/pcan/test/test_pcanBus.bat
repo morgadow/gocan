@@ -1,3 +1,3 @@
 @echo off & setlocal
 
-go test pcanBus_test.go
+go test -tags hardware pcanBus_test.go
