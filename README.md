@@ -6,8 +6,10 @@ A Golang CAN Bus interface supporting different CAN device manufactures.
 > error there. Any help porting this to other platforms is welcome!
 
 ```
-go get github.com/morgadow/gocan
+go get github.com/morgadow/gocan/factory
 ```
+
+When updating from v1.2.0 or older, run `go mod tidy` afterwards to add the new dependency on gopcan.
 
 All devices are used by the same interface:
 
